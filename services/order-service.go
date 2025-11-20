@@ -4,11 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"kafka-tutorial/events"
+	"kafka-tutorial/registry"
+	"log"
 	"os/signal"
 	"syscall"
 	"time"
-
-	event "kafka-tutorial/events"
 
 	"github.com/segmentio/kafka-go"
 )
@@ -22,11 +23,10 @@ func main() {
 
 	fmt.Println("Order Service → generating orders...")
 
-	_, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	event.InitRegistry()
-	schemaRegistry := event.GetRegistry()
+	prefix := registry.GetPrefix("orders.created-value")
 
 	for i := 1; i <= 25; i++ {
 		order := events.OrderCreated{
@@ -36,14 +36,24 @@ func main() {
 			Items:      []string{"iPhone", "case", "charger"},
 		}
 
-		payload, _ := json.Marshal(order)
+		payload, err := json.Marshal(order)
+		if err != nil {
+			log.Fatal(err)
+		}
 
-		w.WriteMessages(context.Background(), kafka.Message{
-			Key:   []byte(order.CustomerID), // ← guarantees ordering per customer
-			Value: payload,
+		// 3. Prepend the 5-byte schema prefix (magic + ID from config)
+		valueWithSchema := append(prefix, payload...)
+
+		err = w.WriteMessages(ctx, kafka.Message{
+			Key:   []byte(order.CustomerID),
+			Value: valueWithSchema, // ← THIS is the key change
 		})
+		if err != nil {
+			log.Printf("Failed to publish: %v", err)
+			continue
+		}
 
-		fmt.Printf("Published OrderCreated → %s (customer %s)\n", order.OrderID, order.CustomerID)
+		fmt.Printf("Published → %s (customer %s) with schema ID\n", order.OrderID, order.CustomerID)
 		time.Sleep(600 * time.Millisecond)
 	}
 }

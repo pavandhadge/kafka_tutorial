@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"kafka-tutorial/events"
+	"kafka-tutorial/registry" // ← our real registry package
 
 	"github.com/segmentio/kafka-go"
 )
@@ -27,11 +28,10 @@ func main() {
 		Brokers: []string{"localhost:9092"},
 		Topic:   "orders.dlq",
 	})
-
 	defer r.Close()
 	defer dlqWriter.Close()
 
-	log.Println("Email Service → waiting for paid orders...")
+	log.Println("Email Service → waiting for paid orders with Schema Registry...")
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -46,16 +46,15 @@ func main() {
 			log.Fatalf("Fatal error: %v", err)
 		}
 
-		log.Printf("Received OrderPaid %s | partition %d | offset %d",
-			string(msg.Value)[:30]+"...", msg.Partition, msg.Offset)
+		log.Printf("Received message | partition %d | offset %d", msg.Partition, msg.Offset)
 
 		if err := processEmailWithRetry(ctx, msg, r, dlqWriter); err != nil {
-			log.Printf("Permanent failure — already sent to DLQ")
+			log.Printf("Permanent failure — sent to DLQ: %v", err)
 		}
 	}
 }
 
-func processEmailWithRetry(ctx context.Context, msg kafka.Message, r *kafka.Reader, dlq *kafka.Writer) error {
+func processEmailWithRetry(ctx context.Context, msg kafka.Message, r *kafka.Reader, dlqWriter *kafka.Writer) error {
 	const maxRetries = 3
 	var lastErr error
 
@@ -68,15 +67,16 @@ func processEmailWithRetry(ctx context.Context, msg kafka.Message, r *kafka.Read
 
 		err := processEmail(msg)
 		if err == nil {
-			// SUCCESS → commit the exact message
-			if err := r.CommitMessages(ctx, msg); err != nil {
-				log.Printf("Commit failed: %v", err)
+			// SUCCESS → commit
+			if commitErr := r.CommitMessages(ctx, msg); commitErr != nil {
+				log.Printf("Commit failed: %v", commitErr)
 			} else {
 				log.Printf("Committed offset %d", msg.Offset)
 			}
 			return nil
 		}
 
+		// Transient error → retry
 		if err.Error() == "simulated transient failure" {
 			lastErr = err
 			continue
@@ -85,39 +85,47 @@ func processEmailWithRetry(ctx context.Context, msg kafka.Message, r *kafka.Read
 		break
 	}
 
-	// All retries failed → DLQ + commit
+	// Permanent failure → DLQ
 	log.Printf("All retries failed → sending to DLQ: %v", lastErr)
-	dlq.WriteMessages(context.Background(), kafka.Message{
+	dlqWriter.WriteMessages(context.Background(), kafka.Message{
 		Key:   msg.Key,
 		Value: msg.Value,
 		Headers: []kafka.Header{
 			{Key: "error", Value: []byte(lastErr.Error())},
+			{Key: "original_topic", Value: []byte(msg.Topic)},
 		},
 	})
-	r.CommitMessages(ctx, msg) // don't loop forever
+	r.CommitMessages(ctx, msg)
 	return lastErr
 }
 
 func processEmail(msg kafka.Message) error {
-	var paid events.OrderPaid
-	if err := json.Unmarshal(msg.Value, &paid); err != nil {
-		return fmt.Errorf("invalid json: %w", err) // permanent
+	// ===== THIS IS THE ONLY NEW PART — SCHEMA DESERIALIZATION =====
+	schema, payload, err := registry.Deserialize(msg.Value)
+	if err != nil {
+		return fmt.Errorf("schema validation failed: %w", err) // goes to DLQ
 	}
 
-	// Simulate occasional network failure to email provider
+	// Convert native map to JSON bytes
+	native, _, err := schema.Codec().NativeFromBinary(payload)
+	if err != nil {
+		return fmt.Errorf("codec error: %w", err)
+	}
+	jsonBytes, _ := json.Marshal(native)
+
+	var paid events.OrderPaid
+	if err := json.Unmarshal(jsonBytes, &paid); err != nil {
+		return fmt.Errorf("unmarshal failed: %w", err)
+	}
+	// ==============================================================
+
+	// Simulate occasional transient failure
 	if rand.Intn(10) == 0 {
 		return fmt.Errorf("simulated transient failure")
 	}
 
-	// === IDEMPOTENCY — THIS IS THE KEY PART ===
-	// In real system:
-	// INSERT INTO sent_emails (order_id, payment_id, sent_at)
-	// VALUES (?, ?, NOW())
-	// ON CONFLICT (order_id) DO NOTHING;
-	//
-	// If row already exists → we silently skip → no duplicate email
-	// If inserted → first time → send email
-	log.Printf("Idempotency check passed — sending email for order %s (would be upsert in DB)", paid.OrderID)
+	// === IDEMPOTENCY (real DB would do this) ===
+	log.Printf("Idempotency check passed — sending email for order %s", paid.OrderID)
 
 	time.Sleep(150 * time.Millisecond)
 	fmt.Printf("Sent receipt email for %s → payment %s\n", paid.OrderID, paid.PaymentID)

@@ -21,8 +21,14 @@ type Config struct {
 var (
 	once   sync.Once
 	config Config
+
 	client *srclient.SchemaRegistryClient
-	cache  sync.Map // subject → []byte (5-byte prefix)
+
+	// subject → prefix ([]byte)
+	prefixCache sync.Map
+
+	// schemaID → *srclient.Schema
+	schemaCache sync.Map
 )
 
 func init() {
@@ -30,9 +36,8 @@ func init() {
 	client = srclient.CreateSchemaRegistryClient(registryURL)
 }
 
-// Load config.yaml (schema IDs from CI/CD)
 func loadConfig() {
-	data, err := os.ReadFile("config.yaml")
+	data, err := os.ReadFile("../schema-config.yaml")
 	if err != nil {
 		log.Fatalf("Failed to read config.yaml: %v", err)
 	}
@@ -41,43 +46,47 @@ func loadConfig() {
 	}
 }
 
-// Get cached 5-byte prefix (magic + schema ID) — blazing fast
+// GetPrefix returns Confluent 5-byte header (magic byte + schemaID)
 func GetPrefix(subject string) []byte {
-	if val, ok := cache.Load(subject); ok {
+	if val, ok := prefixCache.Load(subject); ok {
 		return val.([]byte)
 	}
 
-	once.Do(func() { /* config loaded in init() */ })
-
 	id, exists := config.SchemaIDs[subject]
 	if !exists {
-		log.Fatalf("Schema ID not found in config for subject: %s", subject)
+		log.Fatalf("Schema ID not found in config.yaml for subject: %s", subject)
 	}
 
 	prefix := makePrefix(int32(id))
-	cache.Store(subject, prefix)
+	prefixCache.Store(subject, prefix)
 	return prefix
 }
 
-// Convert schema ID → 5-byte Confluent prefix
 func makePrefix(id int32) []byte {
 	bytes := make([]byte, 5)
+	bytes[0] = 0 // Magic byte
 	binary.BigEndian.PutUint32(bytes[1:], uint32(id))
-	bytes[0] = 0 // magic byte
 	return bytes
 }
 
-// For consumers: extract schema + payload from message
+// Deserialize decodes Confluent wire format
 func Deserialize(msgValue []byte) (*srclient.Schema, []byte, error) {
 	if len(msgValue) < 5 || msgValue[0] != 0 {
 		return nil, nil, fmt.Errorf("invalid Confluent wire format")
 	}
 
 	schemaID := int(binary.BigEndian.Uint32(msgValue[1:5]))
-	schema, err := client.GetSchemaByID(schemaID)
-	if err != nil {
-		return nil, nil, fmt.Errorf("schema not found for ID %d: %w", schemaID, err)
+
+	// Check cache first
+	if cached, ok := schemaCache.Load(schemaID); ok {
+		return cached.(*srclient.Schema), msgValue[5:], nil
 	}
 
+	schema, err := client.GetSchema(schemaID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to fetch schema ID %d: %w", schemaID, err)
+	}
+
+	schemaCache.Store(schemaID, schema)
 	return schema, msgValue[5:], nil
 }

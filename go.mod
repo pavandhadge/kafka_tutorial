@@ -11,4 +11,5 @@ require (
 	github.com/santhosh-tekuri/jsonschema/v5 v5.0.0 // indirect
 	github.com/segmentio/kafka-go v0.4.49 // indirect
 	golang.org/x/sync v0.0.0-20220513210516-0976fa681c29 // indirect
+	gopkg.in/yaml.v3 v3.0.1 // indirect
 )

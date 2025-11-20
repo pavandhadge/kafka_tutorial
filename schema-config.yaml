@@ -1,0 +1,5 @@
+schema_ids:
+  orders.created-value: 1
+  orders.paid-value: 1
+  orders.email-sent-value: 1 # if you decide to produce this event
+  orders.dlq-value: 1

@@ -12,151 +12,152 @@ import (
 	"time"
 
 	"kafka-tutorial/events"
+	"kafka-tutorial/registry"
 
 	"github.com/segmentio/kafka-go"
 )
 
 func main() {
-	// === Readers & Writers ===
-	reader := kafka.NewReader(kafka.ReaderConfig{
+	// Input: consume pending orders
+	orderReader := kafka.NewReader(kafka.ReaderConfig{
 		Brokers: []string{"localhost:9092"},
 		Topic:   "orders.created",
 		GroupID: "payment-service-v1",
-		// No auto-commit!
 	})
 
-	paidWriter := kafka.NewWriter(kafka.WriterConfig{
+	// Output: publish successful payments
+	paymentPublisher := kafka.NewWriter(kafka.WriterConfig{
 		Brokers: []string{"localhost:9092"},
 		Topic:   "orders.paid",
 	})
 
-	dlqWriter := kafka.NewWriter(kafka.WriterConfig{
+	// Fallback: dead-letter queue
+	dlqPublisher := kafka.NewWriter(kafka.WriterConfig{
 		Brokers: []string{"localhost:9092"},
 		Topic:   "orders.dlq",
 	})
 
-	defer reader.Close()
-	defer paidWriter.Close()
-	defer dlqWriter.Close()
+	defer orderReader.Close()
+	defer paymentPublisher.Close()
+	defer dlqPublisher.Close()
 
-	log.Println("Payment Service started — waiting for orders...")
+	log.Println("Payment Service → listening for orders.created")
 
-	// === Graceful shutdown ===
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
 
 	for {
-		// FetchMessage respects context cancellation → graceful shutdown
-		msg, err := reader.FetchMessage(ctx)
+		msg, err := orderReader.FetchMessage(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				log.Println("Shutting down gracefully...")
 				return
 			}
-			log.Fatalf("Fatal error fetching message: %v", err)
+			log.Fatalf("Failed to fetch message: %v", err)
 		}
 
-		log.Printf("Received order %s | partition %d | offset %d",
-			string(msg.Value)[:30]+"...", msg.Partition, msg.Offset)
+		log.Printf("Processing order | partition=%d offset=%d", msg.Partition, msg.Offset)
 
-		// === Process with retry + idempotency ===
-		if err := processWithRetry(ctx, msg, reader, paidWriter, dlqWriter); err != nil {
-			log.Printf("Permanent failure for order — sent to DLQ: %v", err)
+		if err := handleOrderWithRetries(ctx, msg, orderReader, paymentPublisher, dlqPublisher); err != nil {
+			log.Printf("Order processing failed permanently → sent to DLQ: %v", err)
 		}
 	}
 }
 
-func processWithRetry(
+func handleOrderWithRetries(
 	ctx context.Context,
 	msg kafka.Message,
 	reader *kafka.Reader,
-	paidWriter, dlqWriter *kafka.Writer,
+	paymentPublisher, dlqPublisher *kafka.Writer,
 ) error {
-	const maxRetries = 4
-	var lastErr error
+	const maxAttempts = 5 // includes first try
+	var lastError error
 
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if attempt > 0 {
-			backoff := time.Duration(1<<attempt) * time.Second // 1s, 2s, 4s, 8s
-			log.Printf("Retry %d/%d after %v — retrying...", attempt, maxRetries, backoff)
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if attempt > 1 {
+			backoff := time.Duration(1<<(attempt-1)) * time.Second
+			log.Printf("Attempt %d/%d → retrying in %v", attempt, maxAttempts, backoff)
 			time.Sleep(backoff)
 		}
 
-		err := processMessage(ctx, msg, paidWriter)
-		if err == nil {
-			// SUCCESS → commit and exit
+		if err := processOrder(ctx, msg, paymentPublisher); err == nil {
+			// Success → commit offset
 			if commitErr := reader.CommitMessages(ctx, msg); commitErr != nil {
-				log.Printf("Failed to commit offset: %v", commitErr)
-				// We still return nil because message was processed successfully
+				log.Printf("Commit failed (non-fatal): %v", commitErr)
 			} else {
-				log.Printf("Successfully processed & committed offset %d", msg.Offset)
+				log.Printf("Order processed successfully → offset %d committed", msg.Offset)
 			}
 			return nil
+		} else if err.Error() == "transient failure" {
+			lastError = err
+			continue // retry
+		} else {
+			lastError = err
+			break // permanent failure
 		}
-
-		// Transient error → retry
-		if err.Error() == "simulated transient failure" {
-			lastErr = err
-			continue
-		}
-
-		// Permanent error → send to DLQ
-		lastErr = err
-		break
 	}
 
-	// === All retries failed → DLQ ===
-	log.Printf("All %d retries failed → sending to DLQ (last error: %v)", maxRetries, lastErr)
-	dlqWriter.WriteMessages(context.Background(), kafka.Message{
+	// All attempts exhausted → DLQ
+	log.Printf("All %d attempts failed → routing to DLQ: %v", maxAttempts, lastError)
+	dlqPublisher.WriteMessages(context.Background(), kafka.Message{
 		Key:   msg.Key,
 		Value: msg.Value,
 		Headers: []kafka.Header{
-			{Key: "error", Value: []byte(lastErr.Error())},
+			{Key: "error", Value: []byte(lastError.Error())},
 			{Key: "original_topic", Value: []byte(msg.Topic)},
+			{Key: "failure_timestamp", Value: []byte(time.Now().Format(time.RFC3339))},
 		},
 	})
 
-	// Commit so we don’t process forever
-	if commitErr := reader.CommitMessages(ctx, msg); commitErr != nil {
-		log.Printf("Failed to commit after DLQ: %v", commitErr)
-	}
-	return lastErr
+	// Commit so we don't reprocess forever
+	reader.CommitMessages(ctx, msg)
+	return lastError
 }
 
-func processMessage(ctx context.Context, msg kafka.Message, paidWriter *kafka.Writer) error {
+func processOrder(ctx context.Context, msg kafka.Message, paymentPublisher *kafka.Writer) error {
+	// 1. Schema-aware deserialization
+	schema, payload, err := registry.Deserialize(msg.Value)
+	if err != nil {
+		return fmt.Errorf("schema validation failed: %w", err)
+	}
+
+	native, _, err := schema.Codec().NativeFromBinary(payload)
+	if err != nil {
+		return fmt.Errorf("deserialization error: %w", err)
+	}
+
+	jsonBytes, _ := json.Marshal(native)
 	var order events.OrderCreated
-	if err := json.Unmarshal(msg.Value, &order); err != nil {
-		return fmt.Errorf("invalid JSON: %w", err) // permanent
+	if err := json.Unmarshal(jsonBytes, &order); err != nil {
+		return fmt.Errorf("invalid payload: %w", err)
 	}
 
-	// Simulate occasional transient failure
+	// Simulate transient payment gateway failure
 	if rand.Intn(10) == 0 {
-		return fmt.Errorf("simulated transient failure")
+		return fmt.Errorf("transient failure")
 	}
 
-	// Simulate real work
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(200 * time.Millisecond) // simulate payment processing
 
-	paid := events.OrderPaid{
+	// Publish successful payment event
+	paymentEvent := events.OrderPaid{
 		OrderID:   order.OrderID,
 		PaymentID: "PAY-" + order.OrderID,
 		Amount:    order.Total,
 	}
-	payload, _ := json.Marshal(paid)
 
-	if err := paidWriter.WriteMessages(ctx, kafka.Message{
-		Key:   msg.Key, // preserve ordering
-		Value: payload,
+	paymentPayload, _ := json.Marshal(paymentEvent)
+	paymentPrefix := registry.GetPrefix("orders.paid-value")
+	paymentValue := append(paymentPrefix, paymentPayload...)
+
+	if err := paymentPublisher.WriteMessages(ctx, kafka.Message{
+		Key:   msg.Key, // preserve ordering per customer
+		Value: paymentValue,
 	}); err != nil {
 		return err // transient → retry
 	}
 
-	// === Idempotency note (real DB would do this) ===
-	// INSERT INTO payments (order_id, payment_id, amount, status)
-	// VALUES (?, ?, ?, 'completed')
-	// ON CONFLICT (order_id) DO NOTHING;  -- PostgreSQL
-	// This makes duplicates harmless → effectively exactly-once
-
-	log.Printf("Paid %s → published OrderPaid", order.OrderID)
+	// Idempotency handled in downstream DB (UPSERT)
+	log.Printf("Payment completed for order %s", order.OrderID)
 	return nil
 }
