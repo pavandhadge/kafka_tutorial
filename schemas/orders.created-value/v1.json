@@ -1,0 +1,33 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "OrderCreated",
+  "type": "object",
+  "properties": {
+    "order_id": {
+      "type": "string"
+    },
+    "customer_id": {
+      "type": "string"
+    },
+    "total": {
+      "type": "number"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "coupon_code": {
+      "type": ["string", "null"]
+    },
+    "shipping_address": {
+      "type": ["string", "null"]
+    },
+    "priority": {
+      "type": ["string", "null"]
+    }
+  },
+  "required": ["order_id", "customer_id", "total", "items"],
+  "additionalProperties": false
+}

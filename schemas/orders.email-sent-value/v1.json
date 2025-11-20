@@ -1,0 +1,16 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "EmailSent",
+  "type": "object",
+  "properties": {
+    "order_id": {
+      "type": "string"
+    },
+    "to": {
+      "type": "string",
+      "format": "email"
+    }
+  },
+  "required": ["order_id", "to"],
+  "additionalProperties": false
+}
