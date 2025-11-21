@@ -5,27 +5,34 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
-	"math/rand"
-	"os/signal"
-	"syscall"
-	"time"
-
 	"kafka-tutorial/events"
 	"kafka-tutorial/registry" // ← our real registry package
+	"log"
+	"math/rand"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
 
 	"github.com/segmentio/kafka-go"
 )
 
 func main() {
+	brokers := os.Getenv("KAFKA_BROKERS")
+	if brokers == "" {
+		brokers = "localhost:9092"
+	}
+	brokerList := strings.Split(brokers, ",")
+
 	r := kafka.NewReader(kafka.ReaderConfig{
-		Brokers: []string{"localhost:9092"},
+		Brokers: brokerList,
 		Topic:   "orders.paid",
 		GroupID: "email-service-v1",
 	})
 
 	dlqWriter := kafka.NewWriter(kafka.WriterConfig{
-		Brokers: []string{"localhost:9092"},
+		Brokers: brokerList,
 		Topic:   "orders.dlq",
 	})
 	defer r.Close()
@@ -101,20 +108,13 @@ func processEmailWithRetry(ctx context.Context, msg kafka.Message, r *kafka.Read
 
 func processEmail(msg kafka.Message) error {
 	// ===== THIS IS THE ONLY NEW PART — SCHEMA DESERIALIZATION =====
-	schema, payload, err := registry.Deserialize(msg.Value)
+	_, payload, err := registry.Deserialize(msg.Value)
 	if err != nil {
 		return fmt.Errorf("schema validation failed: %w", err) // goes to DLQ
 	}
 
-	// Convert native map to JSON bytes
-	native, _, err := schema.Codec().NativeFromBinary(payload)
-	if err != nil {
-		return fmt.Errorf("codec error: %w", err)
-	}
-	jsonBytes, _ := json.Marshal(native)
-
 	var paid events.OrderPaid
-	if err := json.Unmarshal(jsonBytes, &paid); err != nil {
+	if err := json.Unmarshal(payload, &paid); err != nil {
 		return fmt.Errorf("unmarshal failed: %w", err)
 	}
 	// ==============================================================

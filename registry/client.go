@@ -12,8 +12,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const registryURL = "http://localhost:8081"
-
 type Config struct {
 	SchemaIDs map[string]int `yaml:"schema_ids"`
 }
@@ -33,11 +31,15 @@ var (
 
 func init() {
 	loadConfig()
-	client = srclient.CreateSchemaRegistryClient(registryURL)
+	schemaRegistryURL := os.Getenv("SCHEMA_REGISTRY_URL")
+	if schemaRegistryURL == "" {
+		schemaRegistryURL = "http://localhost:8081"
+	}
+	client = srclient.CreateSchemaRegistryClient(schemaRegistryURL)
 }
 
 func loadConfig() {
-	data, err := os.ReadFile("../schema-config.yaml")
+	data, err := os.ReadFile("/home/pavan/programming/major project/kafka_tutorial/schema-config.yaml")
 	if err != nil {
 		log.Fatalf("Failed to read config.yaml: %v", err)
 	}

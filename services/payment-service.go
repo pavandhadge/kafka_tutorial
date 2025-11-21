@@ -5,35 +5,42 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
-	"math/rand"
-	"os/signal"
-	"syscall"
-	"time"
-
 	"kafka-tutorial/events"
 	"kafka-tutorial/registry"
+	"log"
+	"math/rand"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
 
 	"github.com/segmentio/kafka-go"
 )
 
 func main() {
+	brokers := os.Getenv("KAFKA_BROKERS")
+	if brokers == "" {
+		brokers = "localhost:9092"
+	}
+	brokerList := strings.Split(brokers, ",")
+
 	// Input: consume pending orders
 	orderReader := kafka.NewReader(kafka.ReaderConfig{
-		Brokers: []string{"localhost:9092"},
+		Brokers: brokerList,
 		Topic:   "orders.created",
 		GroupID: "payment-service-v1",
 	})
 
 	// Output: publish successful payments
 	paymentPublisher := kafka.NewWriter(kafka.WriterConfig{
-		Brokers: []string{"localhost:9092"},
+		Brokers: brokerList,
 		Topic:   "orders.paid",
 	})
 
 	// Fallback: dead-letter queue
 	dlqPublisher := kafka.NewWriter(kafka.WriterConfig{
-		Brokers: []string{"localhost:9092"},
+		Brokers: brokerList,
 		Topic:   "orders.dlq",
 	})
 
@@ -116,19 +123,13 @@ func handleOrderWithRetries(
 
 func processOrder(ctx context.Context, msg kafka.Message, paymentPublisher *kafka.Writer) error {
 	// 1. Schema-aware deserialization
-	schema, payload, err := registry.Deserialize(msg.Value)
+	_, payload, err := registry.Deserialize(msg.Value)
 	if err != nil {
 		return fmt.Errorf("schema validation failed: %w", err)
 	}
 
-	native, _, err := schema.Codec().NativeFromBinary(payload)
-	if err != nil {
-		return fmt.Errorf("deserialization error: %w", err)
-	}
-
-	jsonBytes, _ := json.Marshal(native)
 	var order events.OrderCreated
-	if err := json.Unmarshal(jsonBytes, &order); err != nil {
+	if err := json.Unmarshal(payload, &order); err != nil {
 		return fmt.Errorf("invalid payload: %w", err)
 	}
 

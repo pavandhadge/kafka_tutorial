@@ -7,7 +7,9 @@ import (
 	"kafka-tutorial/events"
 	"kafka-tutorial/registry"
 	"log"
+	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -15,8 +17,14 @@ import (
 )
 
 func main() {
+	brokers := os.Getenv("KAFKA_BROKERS")
+	if brokers == "" {
+		brokers = "localhost:9092"
+	}
+	brokerList := strings.Split(brokers, ",")
+
 	w := kafka.NewWriter(kafka.WriterConfig{
-		Brokers: []string{"localhost:9092"},
+		Brokers: brokerList,
 		Topic:   "orders.created",
 	})
 	defer w.Close()
